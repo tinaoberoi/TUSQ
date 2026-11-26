@@ -56,6 +56,9 @@ else()
     message(WARNING "cuQuantum not found. Set via -DCUQUANTUM_DIR=<path> or env var CUQUANTUM_DIR.")
 endif()
 
+# Unit tests. Build and run them all with: cmake --build build --target run_test_all
+add_subdirectory(tests)
+
 # CLI tool: tusq <circuit.qasm> [OPTIONS]
 add_executable(tusq src/tusq.cpp ${SOURCES})
 target_compile_options(tusq PUBLIC -std=c++17)

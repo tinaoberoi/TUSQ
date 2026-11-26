@@ -57,6 +57,7 @@ else()
 endif()
 
 # Unit tests. Build and run them all with: cmake --build build --target run_test_all
+enable_testing()
 add_subdirectory(tests)
 
 # CLI tool: tusq <circuit.qasm> [OPTIONS]
@@ -65,6 +66,18 @@ target_compile_options(tusq PUBLIC -std=c++17)
 target_include_directories(tusq PUBLIC include)
 target_link_libraries(tusq cudart custatevec cutensornet)
 install(TARGETS tusq DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+# Example: GHZ state with amplitude damping, compared with bit flip noise on the same qubit
+add_executable(ghz_noise_comparison examples/ghz_noise_comparison.cpp ${SOURCES})
+target_compile_options(ghz_noise_comparison PUBLIC -std=c++17)
+target_include_directories(ghz_noise_comparison PUBLIC include)
+target_link_libraries(ghz_noise_comparison cudart custatevec cutensornet)
+
+# Example: a simple circuit with amplitude damping in the middle of the trie
+add_executable(damping_mid_tree examples/damping_mid_tree.cpp ${SOURCES})
+target_compile_options(damping_mid_tree PUBLIC -std=c++17)
+target_include_directories(damping_mid_tree PUBLIC include)
+target_link_libraries(damping_mid_tree cudart custatevec cutensornet)
 
 # Install headers so users can do: cmake --install build --prefix /usr/local
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/tusq)

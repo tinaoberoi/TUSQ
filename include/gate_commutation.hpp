@@ -222,14 +222,30 @@ struct CircuitInfo {
         }
     }
 
-    CircuitInfo (std::vector<std::unique_ptr<QuantumGate<scalar_type>>> const& gates, std::vector<uint8_t> const& samples, int const n_qubits) : samples(samples) {
+    /**
+     * @brief Build the standard form of one realization.
+     * The realization can be for a range of gates only. Then samples[i] is the sample of gates[gate_start + i].
+     * @param gates All the gates of the circuit.
+     * @param samples The realization, one sample for each gate in the range.
+     * @param n_qubits Number of qubits in the circuit.
+     * @param gate_start Index of the first gate in the range.
+     */
+    CircuitInfo (std::vector<std::unique_ptr<QuantumGate<scalar_type>>> const& gates, 
+        std::vector<uint8_t> const& samples, 
+        int const n_qubits, 
+        std::size_t const gate_start = 0) : samples(samples) {
+
+        if (gate_start + samples.size() > gates.size()) {
+            throw std::runtime_error("Realization is longer than the gates after gate_start");
+        }
+
         std::vector<std::deque<GateInfo>> circ_info (n_qubits);
-        for (std::size_t i = 0; i < gates.size(); i++) {
+        for (std::size_t i = 0; i < samples.size(); i++) {
             // We need to handle 2 qubit noise separately
-            if (gates[i]->get_gate_id() == GateName::DepolarizingNoise2Qubit) {
-                assert(gates[i]->get_target_qubit_indices().size() == 2);
+            if (gates[gate_start + i]->get_gate_id() == GateName::DepolarizingNoise2Qubit) {
+                assert(gates[gate_start + i]->get_target_qubit_indices().size() == 2);
                 // Use target qubit index 0
-                for (int j = 0; j < gates[i]->get_target_qubit_indices().size(); j++) {
+                for (int j = 0; j < gates[gate_start + i]->get_target_qubit_indices().size(); j++) {
                     GateInfo g;
                     g.real_gate = GateName::DepolarizingNoise2Qubit;
                     int sample_final = (j == 0) ? (samples[i]%4) : (samples[i]/4);
@@ -243,7 +259,7 @@ struct CircuitInfo {
                         g.sampled_gate_id = GateName::I;
                     }
 
-                    g.qubit1 = gates[i]->get_target_qubit_indices()[j];
+                    g.qubit1 = gates[gate_start + i]->get_target_qubit_indices()[j];
                     g.qubit2 = -1;
                     g.is_noisy = true;
                     if (g.sampled_gate_id != GateName::I) {
@@ -252,7 +268,7 @@ struct CircuitInfo {
                 }
                 
             } else {
-                GateInfo g{gates[i], samples[i]};
+                GateInfo g{gates[gate_start + i], samples[i]};
                 int qubit_idx = -1;
                 
                 // Observe that if is_noisy is true, then qubit2 is definitively false!
@@ -337,11 +353,13 @@ class CircuitCommuter{
         /**
          * @brief Constructor for circuit commuter
          * This does the reduction of gates into a form fit for comparison of commutation
+         * @param gate_start Index of the first gate of the realizations. Realizations can be for a range of gates only.
          */
         CircuitCommuter(std::vector<std::unique_ptr<QuantumGate<scalar_type>>> const& gates, 
                 std::map<std::vector<uint8_t>, int> const& realizations, 
                 int const n_qubits, 
-                int const n_threads = 1
+                int const n_threads = 1,
+                std::size_t const gate_start = 0
             ) {
                 
             if (n_threads <= 1) {
@@ -349,7 +367,8 @@ class CircuitCommuter{
                                                 gates, 
                                                 realizations.cbegin(),
                                                 realizations.cend(),
-                                                n_qubits
+                                                n_qubits,
+                                                gate_start
                                             );
 
             } else {
@@ -372,7 +391,8 @@ class CircuitCommuter{
                             std::cref(gates), 
                             itr_begin,
                             itr_end, 
-                            n_qubits
+                            n_qubits,
+                            gate_start
                         )
                     );
 
@@ -386,7 +406,8 @@ class CircuitCommuter{
                                 gates, 
                                 itr_begin,
                                 realizations.cend(),
-                                n_qubits
+                                n_qubits,
+                                gate_start
                             );
                 }
 
@@ -426,11 +447,12 @@ class CircuitCommuter{
         map_format_t populate_realizations_impl(std::vector<std::unique_ptr<QuantumGate<scalar_type>>> const& gates, 
                                                 std::map<std::vector<uint8_t>, int>::const_iterator const itr_begin,
                                                 std::map<std::vector<uint8_t>, int>::const_iterator const itr_end,
-                                                int const n_qubits) {
+                                                int const n_qubits,
+                                                std::size_t const gate_start) {
             map_format_t reduced;
             for (std::map<std::vector<uint8_t>, int>::const_iterator itr = itr_begin; itr != itr_end; itr++) {
 
-                CircuitInfo<scalar_type> c {gates, itr->first, n_qubits};
+                CircuitInfo<scalar_type> c {gates, itr->first, n_qubits, gate_start};
                 
                 typename map_format_t::iterator i = reduced.find(c);
                 

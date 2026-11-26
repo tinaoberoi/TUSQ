@@ -31,7 +31,8 @@ std::string gate_name_to_string(GateName gate) {
         {GateName::Cx, "Cx"},
         {GateName::BitFlipNoise, "BitFlipNoise"},
         {GateName::DepolarizingNoise, "DepolarizingNoise"},
-        {GateName::DepolarizingNoise2Qubit, "DepolarizingNoise2Qubit"}
+        {GateName::DepolarizingNoise2Qubit, "DepolarizingNoise2Qubit"},
+        {GateName::AmplitudeDamping, "AmplitudeDamping"}
     };
 
     auto it = gate_map.find(gate);

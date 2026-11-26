@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <map>
 #include <vector>
+#include <random>
 
 #ifdef __NVCC__
 
@@ -63,6 +64,30 @@
 
 bool almost_equal(double x, double y);
 
+/**
+ * @brief Random generator for all sampling in the library.
+ * Each thread has its own generator. It gets a seed one time, from std::random_device.
+ * Do not seed with time(): runs that start in the same second get the same numbers.
+ */
+inline std::mt19937_64& get_rng() {
+    thread_local std::mt19937_64 rng{
+        (static_cast<uint64_t>(std::random_device{}()) << 32) ^ std::random_device{}()
+    };
+    return rng;
+}
+
+/**
+ * @brief Fill a buffer with uniform random numbers in [0, 1).
+ * @param buffer The buffer to fill. Its size does not change.
+ */
+inline void fill_uniform_random(std::vector<double>& buffer) {
+    std::uniform_real_distribution<double> dist(0.0, 1.0);
+    std::mt19937_64& rng = get_rng();
+    for (double& x : buffer) {
+        x = dist(rng);
+    }
+}
+
 /**  
  * @brief Enumeration of supported CUDA-Q operations
  */
@@ -90,7 +115,8 @@ enum class GateName : uint8_t {
     Mz                      = 21,
     CRz                     = 22,
     RandomGate              = 23,
-    PaddingGate             = 24    // Add padding so we can get the number of gates in this class
+    AmplitudeDamping        = 24,
+    PaddingGate             = 25    // Add padding so we can get the number of gates in this class
 };
 
 // Function to convert GateName enum to a string

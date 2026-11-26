@@ -7,6 +7,7 @@
 #include <cmath>
 #include <algorithm>
 #include <stdexcept>
+#include "helper.hpp"
 
 class MultiGPUQuantumSampler {
 public:
@@ -103,10 +104,7 @@ public:
 
         // Generate random numbers
         std::vector<double> randnums(nMaxShots);
-        srand(time(NULL));
-        for (int i = 0; i < nMaxShots; ++i) {
-            randnums[i] = static_cast<double>(rand()) / RAND_MAX;
-        }
+        fill_uniform_random(randnums);
 
         // Distribute shots among GPUs
         std::vector<int> shotOffsets(nSubSvs + 1, 0);

@@ -18,6 +18,7 @@
 #include "gate.hpp"
 #include "statevec.hpp"
 #include "noise_model.hpp"
+#include "state_dependent_noise.hpp"
 #include "gate_commutation.hpp"
 #include "tracking.hpp"
 
@@ -116,6 +117,8 @@ class QuantumCircuit {
                 gates.push_back(std::make_unique<CRzGate<scalar_type>> (control_qubit_indices, target_qubit_indices, params, prob));
             } else if (g == GateName::RandomGate) {
                 gates.push_back(std::make_unique<RandomGate<scalar_type>> (control_qubit_indices, target_qubit_indices, params, prob));
+            } else if (g == GateName::AmplitudeDamping) {
+                gates.push_back(std::make_unique<AmplitudeDampingNoise<scalar_type>> (control_qubit_indices, target_qubit_indices, params, prob));
             } else {
                 throw std::runtime_error("Not implemented gate " + gate_name_to_string(g) + " yet \n");
             }
@@ -126,6 +129,7 @@ class QuantumCircuit {
          * @param v The state vector to which the circuit will be applied.
          */
         void circuit_pass(StateVector<scalar_type>& v) {
+            throw_if_state_dependent_noise();
             v.init_computation_sv();
             for (std::size_t i = 0; i < gates.size(); i++) {
                 if (!(gates[i]->is_identity())) {
@@ -173,6 +177,9 @@ class QuantumCircuit {
             std::optional<std::map<std::vector<uint8_t>, int>> circuit_realizations = std::nullopt,
             bool do_smart_sampling = false,
             int n_threads = 1) {
+
+            // Both circuit_pass_sample() implementations call this function, so this check covers them
+            throw_if_state_dependent_noise();
 
             std::map<std::vector<uint8_t>, int> realizations;
             int n_qubits = v.get_n_qubits();
@@ -264,13 +271,34 @@ class QuantumCircuit {
             return samples;
         }
 
-        std::map<std::vector<uint8_t>, int> generate_circuit_realizations(int const n_qubits, int const n_shots, int const n_threads = 1) const {
+        /**
+         * @brief Sample realizations of the gates in [gate_start, gate_end) with ER tracking, then apply commutation.
+         * Each realization has one entry per gate in the range, so entry i is for gates[gate_start + i].
+         * The default range is the full circuit.
+         * @param n_qubits Number of qubits in the circuit.
+         * @param n_shots Number of realizations to sample.
+         * @param n_threads Number of threads for the sampling and the commutation.
+         * @param gate_start Index of the first gate in the range.
+         * @param gate_end Index after the last gate in the range. Values larger than the number of gates mean the end of the circuit.
+         * @return A map of realizations and their counts.
+         */
+        std::map<std::vector<uint8_t>, int> generate_circuit_realizations(int const n_qubits, 
+            int const n_shots, 
+            int const n_threads = 1,
+            std::size_t gate_start = 0,
+            std::size_t gate_end = std::numeric_limits<std::size_t>::max()) const {
+
+            gate_end = std::min(gate_end, gates.size());
+            if (gate_start > gate_end) {
+                throw std::runtime_error("Gate range start is after the gate range end");
+            }
+
             std::vector<std::future<std::map<std::vector<uint8_t>, int>>> results_accum;
             if (n_threads <= 1) {
-                std::map<std::vector<uint8_t>, int> realizations = generate_circuit_realizations_impl(n_qubits, n_shots);
+                std::map<std::vector<uint8_t>, int> realizations = generate_circuit_realizations_impl(n_qubits, n_shots, 0, gate_start, gate_end);
 
                 if (do_er_commutation) {
-                    CircuitCommuter<scalar_type> er_commuter(gates, realizations, n_qubits, n_threads);
+                    CircuitCommuter<scalar_type> er_commuter(gates, realizations, n_qubits, n_threads, gate_start);
                     std::map<std::vector<uint8_t>, int> final_realizations = er_commuter();
                     return final_realizations;
                 } else {
@@ -286,7 +314,7 @@ class QuantumCircuit {
                 while (shots_remaining > 0) {
                     int shots_iter = shots_remaining > shots_per_thread ? shots_per_thread : shots_remaining;
                     results_accum.push_back(
-                        std::async(&QuantumCircuit::generate_circuit_realizations_impl, this, n_qubits, shots_iter, tid)
+                        std::async(&QuantumCircuit::generate_circuit_realizations_impl, this, n_qubits, shots_iter, tid, gate_start, gate_end)
                     );
                     shots_remaining -= shots_iter;
                     tid += 1;
@@ -303,7 +331,7 @@ class QuantumCircuit {
                     }
                 }
                 if (do_er_commutation) {
-                    CircuitCommuter<scalar_type> er_commuter(gates, final_results, n_qubits, n_threads);
+                    CircuitCommuter<scalar_type> er_commuter(gates, final_results, n_qubits, n_threads, gate_start);
                     std::map<std::vector<uint8_t>, int> final_realizations = er_commuter();
                     return final_realizations;
                 } else {
@@ -370,6 +398,35 @@ class QuantumCircuit {
             return gates;
         }
 
+        /**
+         * @brief Check whether the circuit has a gate whose branch probabilities depend on the statevector.
+         * @return True if at least one gate is a StateDependentNoise gate.
+         */
+        bool has_state_dependent_noise() const {
+            for (auto const& g : gates) {
+                if (dynamic_cast<StateDependentNoise<scalar_type> const*>(g.get()) != nullptr) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /**
+         * @brief Find the end of the segment that starts at gate_start.
+         * A segment stops before the next state dependent noise gate, because we can only sample that gate
+         * when we know the statevector.
+         * @param gate_start Index of the first gate in the segment.
+         * @return Index of the first state dependent noise gate at or after gate_start, or the number of gates if there is none.
+         */
+        std::size_t get_segment_end(std::size_t gate_start) const {
+            for (std::size_t i = gate_start; i < gates.size(); i++) {
+                if (dynamic_cast<StateDependentNoise<scalar_type> const*>(gates[i].get()) != nullptr) {
+                    return i;
+                }
+            }
+            return gates.size();
+        }
+
     protected:
         std::vector<std::unique_ptr<QuantumGate<scalar_type>>> gates;
         mutable std::size_t gate_id_modulus;
@@ -382,6 +439,18 @@ class QuantumCircuit {
 
         mutable void* gate_workspace;
         mutable std::size_t gate_workspace_size;
+
+        /**
+         * @brief Stop the simulation if the circuit has state dependent noise.
+         * We sample all realizations before the circuit pass, so these gates would always take branch 0,
+         * which gives wrong results without any error.
+         * TrieCircuit does not call this check for these circuits. It uses its own segment path.
+         */
+        void throw_if_state_dependent_noise() const {
+            if (has_state_dependent_noise()) {
+                throw std::runtime_error("State dependent noise (for example amp_damp) is not supported by this simulation path yet");
+            }
+        }
 
         /**
          * @brief Computes the upper bound for the logarithm of a number.
@@ -399,11 +468,18 @@ class QuantumCircuit {
 
         /**
          * @brief Generates a set of circuit realizations based on random sampling.
+         * Only the gates in [gate_start, gate_end) are sampled.
          * @param n_shots Number of samples to generate.
-         * @param mt Random number generator.
+         * @param tid Thread ID, used to change the seed of each thread.
+         * @param gate_start Index of the first gate in the range.
+         * @param gate_end Index after the last gate in the range. The caller makes sure that it is at most gates.size().
          * @return A map of realizations and their counts.
          */
-        std::map<std::vector<uint8_t>, int> generate_circuit_realizations_impl(int const n_qubits, int const n_shots, int32_t tid = 0) const {
+        std::map<std::vector<uint8_t>, int> generate_circuit_realizations_impl(int const n_qubits, 
+            int const n_shots, 
+            int32_t tid, 
+            std::size_t gate_start, 
+            std::size_t gate_end) const {
             std::random_device rd;
             std::mt19937 mt(rd() ^ tid);  
             std::uniform_int_distribution<int32_t> dist(0, std::numeric_limits<int32_t>::max());
@@ -414,11 +490,11 @@ class QuantumCircuit {
             SampleTracker<std::vector<uint8_t>> er_tracker;
 
             for (int i = 0; i < n_shots; i++) {
-                std::vector<uint8_t> realization_sample (gates.size(), 0);
+                std::vector<uint8_t> realization_sample (gate_end - gate_start, 0);
                 // We store the gate IDs in reverse order so that the evaluation is lexicographic
-                for (std::size_t j = 0; j < gates.size(); j++) {
+                for (std::size_t j = gate_start; j < gate_end; j++) {
                     int32_t s = dist(mt);
-                    realization_sample[j] = gates[j]->sample_gate_realization(s);
+                    realization_sample[j - gate_start] = gates[j]->sample_gate_realization(s);
                 }
                 er_tracker(std::move(realization_sample));
             }
@@ -520,6 +596,10 @@ std::pair<StateVector<T>, QuantumCircuit<T>> parse_qasm_file(char const* const f
     for (const auto& g : gates) {
         int n_target_qubits = std::get<2>(g).size();
         circ.add_gate(std::get<0>(g), std::get<2>(g), std::get<3>(g), std::get<4>(g));
+        // The QASM file can have noise gates of its own. We do not add more noise after them.
+        if (std::get<0>(g) == GateName::AmplitudeDamping) {
+            continue;
+        }
         if (add_depolarizing_noise && n_target_qubits == 1) {
             circ.add_gate(GateName::DepolarizingNoise, std::get<2>(g), {}, {}, {prob}); 
         } else if (add_depolarizing_noise && n_target_qubits == 2) {

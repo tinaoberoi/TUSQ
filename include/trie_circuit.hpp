@@ -36,6 +36,13 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
             bool do_init;
             mutable int gpu_id;
 
+            // Segment state for circuits with state dependent noise.
+            // A segment is the range of gates [segment_start, segment_end) before the next state dependent noise gate.
+            // For a circuit without such gates, the segment is the full circuit and circuit is not used.
+            TrieCircuit const* circuit = nullptr;
+            std::size_t segment_start = 0;
+            std::size_t segment_end = 0;
+
             // CPU-side stack for non-invertible gate backtracking.
             // Pinned (page-locked) memory for fast PCIe transfers.
             char* sv_stack;
@@ -72,6 +79,7 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                 gpu_id(0) {
 
                     sv = v;
+                    segment_end = gates.size();
                     init_sv_stack();
             }
 
@@ -86,6 +94,7 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                 randomize(randomize),
                 do_init(true),
                 gpu_id(0) {
+                    segment_end = gates.size();
                     init_sv_stack();
             }
 
@@ -110,7 +119,10 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                 sv_size_bytes(other.sv_size_bytes),
                 stack_size_bytes(other.stack_size_bytes),
                 stack_offset(0),
-                sv_stack(nullptr) {
+                sv_stack(nullptr),
+                circuit(other.circuit),
+                segment_start(other.segment_start),
+                segment_end(other.segment_end) {
 
                     other.sv.save_computation_sv();
                     other.gpu_id += 1;
@@ -132,7 +144,10 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                 sv_size_bytes(std::move(other.sv_size_bytes)),
                 stack_size_bytes(std::move(other.stack_size_bytes)),
                 stack_offset(std::move(other.stack_offset)),
-                sv_stack(other.sv_stack) {
+                sv_stack(other.sv_stack),
+                circuit(other.circuit),
+                segment_start(other.segment_start),
+                segment_end(other.segment_end) {
                     other.sv_stack = nullptr;
             }
 
@@ -149,6 +164,9 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                 sv_size_bytes = other.sv_size_bytes;
                 stack_size_bytes = other.stack_size_bytes;
                 stack_offset = 0;
+                circuit = other.circuit;
+                segment_start = other.segment_start;
+                segment_end = other.segment_end;
                 #ifdef __NVCC__
                 if (sv_stack != nullptr) cudaFreeHost(sv_stack);
                 sv_stack = nullptr;
@@ -170,6 +188,9 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                 sv_size_bytes = std::move(other.sv_size_bytes);
                 stack_size_bytes = std::move(other.stack_size_bytes);
                 stack_offset = std::move(other.stack_offset);
+                circuit = other.circuit;
+                segment_start = other.segment_start;
+                segment_end = other.segment_end;
                 #ifdef __NVCC__
                 if (sv_stack != nullptr) cudaFreeHost(sv_stack);
                 #endif
@@ -187,9 +208,10 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                 samples.get().insert(samples.get().end(), samples_shot.cbegin(), samples_shot.cend());
             }
             
-            void operator() (uint8_t realization_sample, std::size_t frequency, bool going_down, bool is_leaf) {
-                // Apply the actual gate for the point we are at in the circuit.
-                // If going up, then we need to move back to reach the correct gate. 
+            /**
+             * @brief Copy the statevector to the GPU, if we did not do it yet.
+             */
+            void init_computation_once() {
                 if (do_init) {
                     #ifdef __NVCC__
                         // HANDLE_CUDA_ERROR (cudaSetDevice(gpu_id));
@@ -197,6 +219,135 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                     sv.init_computation_sv();
                     do_init = false;
                 }
+            }
+
+            #ifdef __NVCC__
+            /**
+             * @brief Copy the statevector to the top of the CPU stack.
+             */
+            void push_sv() {
+                if (stack_offset + sv_size_bytes > stack_size_bytes) {
+                    throw std::runtime_error("Statevector stack overflow");
+                }
+                HANDLE_CUDA_ERROR(cudaMemcpy(
+                    sv_stack + stack_offset,
+                    sv.get_sv_values(),
+                    sv_size_bytes,
+                    cudaMemcpyDeviceToHost));
+                stack_offset += sv_size_bytes;
+            }
+
+            /**
+             * @brief Copy the top of the CPU stack back to the statevector. The stack does not change.
+             */
+            void restore_sv_from_top() {
+                HANDLE_CUDA_ERROR(cudaMemcpy(
+                    sv.get_sv_values(),
+                    sv_stack + stack_offset - sv_size_bytes,
+                    sv_size_bytes,
+                    cudaMemcpyHostToDevice));
+            }
+
+            /**
+             * @brief Copy the top of the CPU stack back to the statevector, and remove it from the stack.
+             */
+            void pop_sv() {
+                restore_sv_from_top();
+                stack_offset -= sv_size_bytes;
+            }
+            #endif // __NVCC__
+
+            /**
+             * @brief Sample n_shots bitstrings from the statevector and add them to the samples.
+             */
+            void sample_leaf(std::size_t n_shots) {
+                sv.init_sampler(n_shots, true);
+                sv.sample_sv(n_shots, randomize);
+                sv.deinit_sampler(true);
+                insert_local_samples(sv.get_sample_indices());
+            }
+
+            /**
+             * @brief Run the gates in [gate_start, end of circuit) on the statevector, for n_shots shots.
+             * We sample the realizations of one segment, put them in a trie, and traverse the trie.
+             * At each leaf of the trie, end_segment() continues with the next segment.
+             * When the function returns, the statevector is the same as before the call.
+             * @param gate_start Index of the first gate of the segment.
+             * @param n_shots Number of shots that reach this segment.
+             */
+            void run_segment(std::size_t gate_start, std::size_t n_shots) {
+                segment_start = gate_start;
+                segment_end = circuit->get_segment_end(gate_start);
+                circuit_idx = gate_start;
+
+                // The trie of an empty segment has only a root, and the traversal does not call us.
+                // So we go to the end of the segment directly.
+                if (segment_start == segment_end) {
+                    end_segment(n_shots);
+                    return;
+                }
+
+                // Inner levels are serial, so we use 1 thread
+                std::map<std::vector<uint8_t>, int> realizations = circuit->generate_circuit_realizations(
+                    sv.get_n_qubits(), static_cast<int>(n_shots), 1, segment_start, segment_end);
+
+                // Each level needs its own trie, because the trie of the level above is still in its traversal
+                Trie<uint8_t> segment_trie;
+                for (auto const& p : realizations) {
+                    segment_trie.add_trie_word(p.first, p.second);
+                }
+                Trie<uint8_t>::callback_func_t cb = std::ref(*this);
+                segment_trie.trie_traverse(cb);
+            }
+
+            /**
+             * @brief Continue at the end of a segment, with n_shots shots.
+             * At the end of the circuit we sample. Otherwise the next gate is a state dependent noise gate.
+             * We get its branch probabilities from the statevector, split the shots between the branches,
+             * and run the next segment for each branch.
+             * When the function returns, the statevector is the same as before the call.
+             * @param n_shots Number of shots that reach the end of this segment.
+             */
+            void end_segment(std::size_t n_shots) {
+                if (segment_end == gates.size()) {
+                    sample_leaf(n_shots);
+                    return;
+                }
+
+                #ifdef __NVCC__
+                auto const& gate = dynamic_cast<StateDependentNoise<scalar_type> const&>(*gates[segment_end]);
+                std::vector<double> branch_probabilities = gate.get_branch_probabilities(sv);
+                std::vector<int> branch_shots = gate.split_shots(static_cast<int>(n_shots), branch_probabilities);
+
+                // We go back to this segment after the branches, so we save where we are
+                int const saved_circuit_idx = circuit_idx;
+                std::size_t const saved_segment_start = segment_start;
+                std::size_t const saved_segment_end = segment_end;
+
+                // The branches are not invertible, so we save the statevector and restore it after each branch
+                push_sv();
+                for (std::size_t b = 0; b < branch_shots.size(); b++) {
+                    if (branch_shots[b] == 0) {
+                        continue;
+                    }
+                    gate.apply_branch(sv, static_cast<int32_t>(b), branch_probabilities[b]);
+                    run_segment(saved_segment_end + 1, branch_shots[b]);
+                    restore_sv_from_top();
+                }
+                pop_sv();
+
+                circuit_idx = saved_circuit_idx;
+                segment_start = saved_segment_start;
+                segment_end = saved_segment_end;
+                #else
+                throw std::runtime_error("State dependent noise needs a GPU build");
+                #endif // __NVCC__
+            }
+
+            void operator() (uint8_t realization_sample, std::size_t frequency, bool going_down, bool is_leaf) {
+                // Apply the actual gate for the point we are at in the circuit.
+                // If going up, then we need to move back to reach the correct gate. 
+                init_computation_once();
 
                 if (!going_down) {
                     circuit_idx -= 1;
@@ -206,20 +357,10 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                 #ifdef __NVCC__
                 if (!gate.is_invertible()) {
                     if (going_down) {
-                        HANDLE_CUDA_ERROR(cudaMemcpy(
-                            sv_stack + stack_offset,
-                            sv.get_sv_values(),
-                            sv_size_bytes,
-                            cudaMemcpyDeviceToHost));
-                        stack_offset += sv_size_bytes;
+                        push_sv();
                         gate.apply_gate(sv, realization_sample, false);
                     } else {
-                        stack_offset -= sv_size_bytes;
-                        HANDLE_CUDA_ERROR(cudaMemcpy(
-                            sv.get_sv_values(),
-                            sv_stack + stack_offset,
-                            sv_size_bytes,
-                            cudaMemcpyHostToDevice));
+                        pop_sv();
                     }
                 } else {
                     gate.apply_gate(sv, realization_sample, !going_down);
@@ -237,14 +378,11 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                     throw std::runtime_error("Circuit Index out of bounds!");
                 }
 
-                // We've reached the end of the circuit, sample from whatever statevector we have
+                // We've reached the end of the segment. Without state dependent noise, this is the end of the circuit,
+                // and we sample from whatever statevector we have.
                 if (is_leaf && going_down) {
-                    // Sample from statevector
-                    assert(circuit_idx == gates.size());
-                    sv.init_sampler(frequency, true);
-                    sv.sample_sv(frequency, randomize);
-                    sv.deinit_sampler(true);
-                    insert_local_samples(sv.get_sample_indices());
+                    assert(circuit_idx == segment_end);
+                    end_segment(frequency);
                 }
             }
         };
@@ -336,15 +474,12 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
         std::size_t populate_trie(std::map<std::vector<uint8_t>, int> const& realizations, int const n_threads = 64) {
             sample_trie.clear();
             std::size_t count = 0;
-            if (n_threads < 1 && n_threads < realizations.size()) {
-                // We opt not to do this, since smart sampling reduces the number of realizations
-                populate_trie_parallel(realizations, n_threads);
-            } else {
-                for (auto& p : realizations) {
-                    std::vector<uint8_t> realization = p.first;
-                    sample_trie.add_trie_word(realization, p.second);
-                    count += 1;
-                }
+            // We build the trie serially. We opt not to use populate_trie_parallel(), since smart sampling
+            // reduces the number of realizations. n_threads is not used.
+            for (auto& p : realizations) {
+                std::vector<uint8_t> realization = p.first;
+                sample_trie.add_trie_word(realization, p.second);
+                count += 1;
             }
             return count;
         }
@@ -363,6 +498,10 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
             std::optional<std::map<std::vector<uint8_t>, int>> circuit_realizations = std::nullopt,
             bool do_smart_sampling = false,
             int n_threads = 64) override {      
+
+            if (this->has_state_dependent_noise()) {
+                return circuit_pass_sample_segments(v, n_shots, randomize, circuit_realizations, do_smart_sampling);
+            }
 
             std::map<std::vector<uint8_t>, int> realizations = this->circuit_preprocess(v, 
                                                                 n_shots, 
@@ -387,6 +526,39 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                 sample_trie.trie_traverse(cb, this->num_gpus);
             }
 
+            return samples;
+        }
+
+        /**
+         * @brief Applies the circuit multiple times and samples the output states, for a circuit with state dependent noise.
+         * We cannot sample the state dependent noise gates before the circuit pass. So we split the circuit into segments
+         * at these gates, and sample the realizations of each segment when we reach it.
+         * The traversal is serial.
+         * @param v The state vector on which the circuit is applied.
+         * @param n_shots Number of times to sample the circuit.
+         * @param randomize Whether to randomize sampling (defaults to true).
+         * @param circuit_realizations Must be empty. We cannot sample the realizations before the circuit pass.
+         * @param do_smart_sampling Must be false. Smart sampling is not supported with state dependent noise.
+         * @return A vector of sampled state indices.
+         */
+        std::vector<custatevecIndex_t> circuit_pass_sample_segments(StateVector<scalar_type>& v,
+            int n_shots,
+            bool randomize,
+            std::optional<std::map<std::vector<uint8_t>, int>> const& circuit_realizations,
+            bool do_smart_sampling) {
+
+            if (circuit_realizations.has_value()) {
+                throw std::runtime_error("Precomputed realizations are not supported with state dependent noise");
+            }
+            if (do_smart_sampling) {
+                throw std::runtime_error("Smart sampling is not supported with state dependent noise");
+            }
+
+            std::vector<custatevecIndex_t> samples;
+            CircuitTrieCallback callback_func{this->gates, std::move(v), std::ref(samples), randomize};
+            callback_func.circuit = this;
+            callback_func.init_computation_once();
+            callback_func.run_segment(0, n_shots);
             return samples;
         }
 
@@ -432,6 +604,10 @@ std::pair<StateVector<T>, TrieCircuit<T>> parse_qasm_file_trie(char const* const
     for (const auto& g : gates) {
         int n_target_qubits = std::get<2>(g).size();
         circ.add_gate(std::get<0>(g), std::get<2>(g), std::get<3>(g), std::get<4>(g));
+        // The QASM file can have noise gates of its own. We do not add more noise after them.
+        if (std::get<0>(g) == GateName::AmplitudeDamping) {
+            continue;
+        }
         if (add_depolarizing_noise && n_target_qubits == 1) {
             circ.add_gate(GateName::DepolarizingNoise, std::get<2>(g), {}, {}, {prob}); 
         } else if (add_depolarizing_noise && n_target_qubits == 2) {

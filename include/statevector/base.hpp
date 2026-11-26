@@ -3,6 +3,7 @@
 
 #include <utility>
 #include <vector>
+#include <array>
 #include <memory>
 #include <initializer_list>
 #include <iostream>
@@ -376,10 +377,7 @@ class BaseStateVector{
             // Sample random numbers
             if (randomize) {
                 rand_nums.resize(n_shots);
-                srand(time(nullptr));
-                for (int i = 0; i < n_shots; i++) {
-                    rand_nums[i] = (static_cast<double>(rand()) / RAND_MAX);
-                }
+                fill_uniform_random(rand_nums);
             }
 
             // Sample bit strings
@@ -444,6 +442,17 @@ class BaseStateVector{
          */
         std::size_t get_n_qubits() const {
             return n_qubits;
+        }
+
+        /**
+         * @brief Get the squared norm of the part of the statevector where a qubit is 0, and where it is 1.
+         * The statevector must be on the GPU (in compute mode). It need not be normalized.
+         * Each backend that supports state dependent noise must override this function.
+         * @param qubit Index of the qubit.
+         * @returns {sum of |amplitude|^2 where the qubit is 0, sum of |amplitude|^2 where the qubit is 1}
+         */
+        virtual std::array<double, 2> get_qubit_abs2sums(int32_t qubit) {
+            throw std::runtime_error("get_qubit_abs2sums() is not supported by this computation backend");
         }
 
         std::size_t get_sv_size_bytes() const {

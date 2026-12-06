@@ -119,6 +119,8 @@ class QuantumCircuit {
                 gates.push_back(std::make_unique<RandomGate<scalar_type>> (control_qubit_indices, target_qubit_indices, params, prob));
             } else if (g == GateName::AmplitudeDamping) {
                 gates.push_back(std::make_unique<AmplitudeDampingNoise<scalar_type>> (control_qubit_indices, target_qubit_indices, params, prob));
+            } else if (g == GateName::FixedProbabilityAmplitudeDamping) {
+                gates.push_back(std::make_unique<FixedProbabilityAmplitudeDamping<scalar_type>> (control_qubit_indices, target_qubit_indices, params, prob));
             } else {
                 throw std::runtime_error("Not implemented gate " + gate_name_to_string(g) + " yet \n");
             }

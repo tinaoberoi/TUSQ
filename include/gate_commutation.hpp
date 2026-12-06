@@ -34,7 +34,7 @@ enum class CommutationResult : uint8_t {
  */
 template <typename scalar_type>
 struct CircuitInfo {
-    static inline std::size_t constexpr hashsize = 2; 
+    static inline std::size_t constexpr hashsize = 3; 
 
     /**
      * @brief Metadata buffer for a gate. These are the elements that go on the deque. 
@@ -46,11 +46,16 @@ struct CircuitInfo {
         bool is_noisy;
         int32_t qubit1;
         int32_t qubit2;
+        // The sample of a gate that is not noisy (is_noisy is false). It is 0 for noisy gates.
+        // A noiseless gate always has sample 0. A gate with more than one realization that we cannot commute
+        // (for example a non-invertible noise gate) can have other samples. Each sample is a different operation,
+        // so the sample must be in the hash. Otherwise we merge realizations that are not equivalent.
+        uint8_t sample_idx;
     
-        GateInfo() : real_gate(GateName::I), sampled_gate_id(GateName::I), is_noisy(false), qubit1(-1), qubit2(-1) {}
+        GateInfo() : real_gate(GateName::I), sampled_gate_id(GateName::I), is_noisy(false), qubit1(-1), qubit2(-1), sample_idx(0) {}
     
-        GateInfo(GateInfo const& other) : real_gate(other.real_gate), sampled_gate_id(other.sampled_gate_id), is_noisy(other.is_noisy), qubit1(other.qubit1), qubit2(other.qubit2) {}
-        GateInfo(GateInfo&& other) : real_gate(other.real_gate), sampled_gate_id(other.sampled_gate_id), is_noisy(other.is_noisy), qubit1(other.qubit1), qubit2(other.qubit2) {}
+        GateInfo(GateInfo const& other) : real_gate(other.real_gate), sampled_gate_id(other.sampled_gate_id), is_noisy(other.is_noisy), qubit1(other.qubit1), qubit2(other.qubit2), sample_idx(other.sample_idx) {}
+        GateInfo(GateInfo&& other) : real_gate(other.real_gate), sampled_gate_id(other.sampled_gate_id), is_noisy(other.is_noisy), qubit1(other.qubit1), qubit2(other.qubit2), sample_idx(other.sample_idx) {}
     
         GateInfo& operator= (GateInfo const& other) {
             real_gate = other.real_gate;
@@ -58,6 +63,7 @@ struct CircuitInfo {
             is_noisy = other.is_noisy;
             qubit1 = other.qubit1;
             qubit2 = other.qubit2;
+            sample_idx = other.sample_idx;
             return *this;
         }
     
@@ -67,6 +73,7 @@ struct CircuitInfo {
             is_noisy = other.is_noisy;
             qubit1 = other.qubit1;
             qubit2 = other.qubit2;
+            sample_idx = other.sample_idx;
             return *this;
         }
     
@@ -76,6 +83,7 @@ struct CircuitInfo {
             is_noisy = false;
             qubit1 = -1;
             qubit2 = -1;
+            sample_idx = 0;
             real_gate = id;
             sampled_gate_id = id;
             std::vector<int32_t> const& target_qubits = gate->get_target_qubit_indices();
@@ -110,6 +118,7 @@ struct CircuitInfo {
                 sampled_gate_id = id;
             } else {
                 sampled_gate_id = id;
+                sample_idx = sample_idx_p;
             }
         }
     
@@ -158,17 +167,19 @@ struct CircuitInfo {
             return (sampled_gate_id == other.sampled_gate_id) &&
                     (is_noisy == other.is_noisy) && 
                     (qubit1 == other.qubit1) && 
-                    (qubit2 == other.qubit2);
+                    (qubit2 == other.qubit2) &&
+                    (sample_idx == other.sample_idx);
         }
 
         bool operator< (GateInfo const& other) const {
-            return std::tie(sampled_gate_id, is_noisy, qubit1, qubit2) < std::tie(other.sampled_gate_id, other.is_noisy, other.qubit1, other.qubit2);
+            return std::tie(sampled_gate_id, is_noisy, qubit1, qubit2, sample_idx) < std::tie(other.sampled_gate_id, other.is_noisy, other.qubit1, other.qubit2, other.sample_idx);
         }
 
         std::array<uint8_t, hashsize> serialize() const {
             return {
                 static_cast<uint8_t>(sampled_gate_id),
-                static_cast<uint8_t>(qubit1)
+                static_cast<uint8_t>(qubit1),
+                sample_idx
             };
         }
     };

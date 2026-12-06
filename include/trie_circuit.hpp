@@ -42,6 +42,8 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
             TrieCircuit const* circuit = nullptr;
             std::size_t segment_start = 0;
             std::size_t segment_end = 0;
+            // Number of threads for ER tracking and commutation of each segment
+            int n_threads = 1;
 
             // CPU-side stack for non-invertible gate backtracking.
             // Pinned (page-locked) memory for fast PCIe transfers.
@@ -122,7 +124,8 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                 sv_stack(nullptr),
                 circuit(other.circuit),
                 segment_start(other.segment_start),
-                segment_end(other.segment_end) {
+                segment_end(other.segment_end),
+                n_threads(other.n_threads) {
 
                     other.sv.save_computation_sv();
                     other.gpu_id += 1;
@@ -147,7 +150,8 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                 sv_stack(other.sv_stack),
                 circuit(other.circuit),
                 segment_start(other.segment_start),
-                segment_end(other.segment_end) {
+                segment_end(other.segment_end),
+                n_threads(other.n_threads) {
                     other.sv_stack = nullptr;
             }
 
@@ -167,6 +171,7 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                 circuit = other.circuit;
                 segment_start = other.segment_start;
                 segment_end = other.segment_end;
+                n_threads = other.n_threads;
                 #ifdef __NVCC__
                 if (sv_stack != nullptr) cudaFreeHost(sv_stack);
                 sv_stack = nullptr;
@@ -191,6 +196,7 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                 circuit = other.circuit;
                 segment_start = other.segment_start;
                 segment_end = other.segment_end;
+                n_threads = other.n_threads;
                 #ifdef __NVCC__
                 if (sv_stack != nullptr) cudaFreeHost(sv_stack);
                 #endif
@@ -287,9 +293,9 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
                     return;
                 }
 
-                // Inner levels are serial, so we use 1 thread
+                // The trie traversal is serial, but ER tracking and commutation of the segment can use threads
                 std::map<std::vector<uint8_t>, int> realizations = circuit->generate_circuit_realizations(
-                    sv.get_n_qubits(), static_cast<int>(n_shots), 1, segment_start, segment_end);
+                    sv.get_n_qubits(), static_cast<int>(n_shots), n_threads, segment_start, segment_end);
 
                 // Each level needs its own trie, because the trie of the level above is still in its traversal
                 Trie<uint8_t> segment_trie;
@@ -500,7 +506,7 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
             int n_threads = 64) override {      
 
             if (this->has_state_dependent_noise()) {
-                return circuit_pass_sample_segments(v, n_shots, randomize, circuit_realizations, do_smart_sampling);
+                return circuit_pass_sample_segments(v, n_shots, randomize, circuit_realizations, do_smart_sampling, n_threads);
             }
 
             std::map<std::vector<uint8_t>, int> realizations = this->circuit_preprocess(v, 
@@ -533,19 +539,21 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
          * @brief Applies the circuit multiple times and samples the output states, for a circuit with state dependent noise.
          * We cannot sample the state dependent noise gates before the circuit pass. So we split the circuit into segments
          * at these gates, and sample the realizations of each segment when we reach it.
-         * The traversal is serial.
+         * The traversal is serial. ER tracking and commutation of each segment use n_threads threads.
          * @param v The state vector on which the circuit is applied.
          * @param n_shots Number of times to sample the circuit.
          * @param randomize Whether to randomize sampling (defaults to true).
          * @param circuit_realizations Must be empty. We cannot sample the realizations before the circuit pass.
          * @param do_smart_sampling Must be false. Smart sampling is not supported with state dependent noise.
+         * @param n_threads Number of threads for ER tracking and commutation of each segment.
          * @return A vector of sampled state indices.
          */
         std::vector<custatevecIndex_t> circuit_pass_sample_segments(StateVector<scalar_type>& v,
             int n_shots,
             bool randomize,
             std::optional<std::map<std::vector<uint8_t>, int>> const& circuit_realizations,
-            bool do_smart_sampling) {
+            bool do_smart_sampling,
+            int n_threads = 1) {
 
             if (circuit_realizations.has_value()) {
                 throw std::runtime_error("Precomputed realizations are not supported with state dependent noise");
@@ -557,6 +565,7 @@ class TrieCircuit : public QuantumCircuit<scalar_type> {
             std::vector<custatevecIndex_t> samples;
             CircuitTrieCallback callback_func{this->gates, std::move(v), std::ref(samples), randomize};
             callback_func.circuit = this;
+            callback_func.n_threads = n_threads;
             callback_func.init_computation_once();
             callback_func.run_segment(0, n_shots);
             return samples;

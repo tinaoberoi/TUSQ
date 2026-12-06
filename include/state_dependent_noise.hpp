@@ -242,4 +242,99 @@ class AmplitudeDampingNoise : public StateDependentNoise<scalar_type> {
         double gamma;                                   // Decay probability of |1>
 };
 
+/**
+ * @brief Amplitude damping with fixed branch probabilities, for timing tests only.
+ * This gate applies the same Kraus operators as AmplitudeDampingNoise, in the same way. But the probability of a decay
+ * is a fixed value from the user, and not gamma * P(qubit = 1) from the statevector. So ER tracking samples the
+ * branches before the circuit pass, and the circuit uses the normal trie path for non-invertible gates.
+ * Use it to compare the cost of state dependent noise with the cost of a non-invertible gate with the same operators.
+ * The result is correct only if the fixed probability is equal to gamma * P(qubit = 1) at the gate, for each
+ * realization. Otherwise the branch probabilities are wrong, and the statevector is not normalized after the gate.
+ * @tparam scalar_type The numeric type used for quantum operations.
+ */
+template <typename scalar_type>
+class FixedProbabilityAmplitudeDamping : public QuantumGate<scalar_type> {
+    public:
+    /**
+     * @brief Constructs a fixed probability amplitude damping gate.
+     * @param control_qubit_indices Indices of control qubits. Must be empty.
+     * @param target_qubit_indices Indices of target qubits. Must have exactly one qubit.
+     * @param params Parameters for noise. params[0] is gamma, the decay probability of |1>, in [0, 1].
+     * @param prob prob[0] is the fixed probability of a decay, in [0, 1].
+     */
+    FixedProbabilityAmplitudeDamping(std::vector<int32_t> const& control_qubit_indices = {},
+        std::vector<int32_t> const& target_qubit_indices = {},
+        std::vector<double> const& params = {},
+        std::vector<double> const& prob = {0.0f}) : QuantumGate<scalar_type>(control_qubit_indices, target_qubit_indices, params) {
+        this->gate_id = static_cast<uint8_t>(GateName::FixedProbabilityAmplitudeDamping);
+        if (!control_qubit_indices.empty()) {
+            throw std::runtime_error("Fixed probability amplitude damping does not support control qubits");
+        }
+        if (target_qubit_indices.size() != 1) {
+            throw std::runtime_error("Fixed probability amplitude damping acts on exactly one target qubit");
+        }
+        if (params.size() != 1) {
+            throw std::runtime_error("Fixed probability amplitude damping needs exactly one parameter, gamma");
+        }
+        if (prob.size() != 1) {
+            throw std::runtime_error("Fixed probability amplitude damping needs exactly one probability, the decay probability");
+        }
+        gamma = params[0];
+        double p_decay = prob[0];
+        if (gamma < 0.0 || gamma > 1.0 || p_decay < 0.0 || p_decay > 1.0) {
+            throw std::runtime_error("Gamma and the decay probability must be in [0, 1]");
+        }
+        this->probability = {1.0 - p_decay, p_decay};
+    }
+
+    /**
+     * @brief Sets the number of possible realizations from the fixed probabilities.
+     * @param vec The state vector. Not used.
+     */
+    void init_gate(StateVector<scalar_type> const& vec) override {
+        this->possibilities = this->probability.size();
+        return;
+    }
+
+    /**
+     * @brief Applies K0 or K1, divided by sqrt of the fixed branch probability.
+     * We make a new KrausOperatorGate for each call, the same as AmplitudeDampingNoise::apply_branch(),
+     * so that the cost of each application is the same for both gates.
+     * @param vec The state vector, on the GPU.
+     * @param sample 0 for no decay (K0), 1 for decay (K1).
+     * @param apply_inverse Must be false. The gate is not invertible.
+     * @return CUDA state vector application status.
+     */
+    custatevecStatus_t apply_gate(StateVector<scalar_type>& vec, int32_t sample = 0, bool apply_inverse = false) const override {
+        if (apply_inverse) {
+            throw std::runtime_error("Fixed probability amplitude damping is not invertible, restore the statevector from a snapshot instead");
+        }
+        double branch_probability = this->probability.at(sample);
+        if (branch_probability <= 0.0) {
+            throw std::runtime_error("Cannot apply an amplitude damping branch with zero probability");
+        }
+        double scale = 1.0 / std::sqrt(branch_probability);
+        if (sample == 0) {
+            QuantumMatrix<scalar_type> k0 = {{scale, 0.}, {0., 0.}, {0., 0.}, {std::sqrt(1.0 - gamma) * scale, 0.}};
+            KrausOperatorGate<scalar_type> k0_gate {this->target_qubit_indices, k0, GateName::FixedProbabilityAmplitudeDamping};
+            return k0_gate.apply_gate(vec);
+        } else {
+            QuantumMatrix<scalar_type> k1 = {{0., 0.}, {std::sqrt(gamma) * scale, 0.}, {0., 0.}, {0., 0.}};
+            KrausOperatorGate<scalar_type> k1_gate {this->target_qubit_indices, k1, GateName::FixedProbabilityAmplitudeDamping};
+            return k1_gate.apply_gate(vec);
+        }
+    }
+
+    /**
+     * @brief This gate is not invertible.
+     * @return false
+     */
+    bool is_invertible() const override {
+        return false;
+    }
+
+    private:
+        double gamma;                                   // Decay probability of |1>
+};
+
 #endif // FAST_SIMULATOR_STATE_DEPENDENT_NOISE_HDR

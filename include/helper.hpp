@@ -116,7 +116,8 @@ enum class GateName : uint8_t {
     CRz                     = 22,
     RandomGate              = 23,
     AmplitudeDamping        = 24,
-    PaddingGate             = 25    // Add padding so we can get the number of gates in this class
+    FixedProbabilityAmplitudeDamping = 25,
+    PaddingGate             = 26    // Add padding so we can get the number of gates in this class
 };
 
 // Function to convert GateName enum to a string

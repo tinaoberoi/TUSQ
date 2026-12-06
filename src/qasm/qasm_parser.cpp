@@ -11,6 +11,8 @@ QASMParser::QASMParser(char const* const filename) : input_file(filename, std::i
     std::string line;
     while (!input_file.eof()) {
         std::getline(input_file, line);
+        // Remove the indentation, so that an indented gate is not read as an empty command
+        line.erase(0, line.find_first_not_of(" \t"));
         // Empty line or single-char line (stray whitespace/newline), ignore
         if (line.size() <= 1) {
             continue;
@@ -102,6 +104,10 @@ void QASMParser::parse_tokens(std::vector<std::string_view> const& tokens, std::
     }
     std::string_view const command = tokens[0];
 
+    // The gate name is the command without its parameters, for example "rz" for "rz(1.23)".
+    // We compare full names, so that an unknown gate such as "rzx" does not match "rz".
+    std::string_view const gate_name = command.substr(0, command.find('('));
+
     // We also maintain the remainder of the string in case we require it for comma separation
     std::string_view rem = line_ref.substr(command.size());
 
@@ -154,7 +160,7 @@ void QASMParser::parse_tokens(std::vector<std::string_view> const& tokens, std::
             std::make_tuple<GateName, std::string, std::vector<int>, std::vector<int>, std::vector<double>>(
                 GateName::X, std::string(reg_name), {target_qubit_index}, {control_qubit_index}, {})
         );
-    } else if (command.substr(0, 2) == "rx") {
+    } else if (gate_name == "rx") {
         std::vector<double> params = parse_params(command);
         std::string_view reg_name = tokens[1].substr(0, tokens[1].find('['));
         int target_qubit_index = parse_qubit_index(tokens[1]);
@@ -163,7 +169,7 @@ void QASMParser::parse_tokens(std::vector<std::string_view> const& tokens, std::
             std::make_tuple<GateName, std::string, std::vector<int>, std::vector<int>, std::vector<double>>(
                 GateName::X, std::string(reg_name), {target_qubit_index}, {}, std::move(params))
         );
-    } else if (command.substr(0, 2) == "ry") {
+    } else if (gate_name == "ry") {
         std::vector<double> params = parse_params(command);
         std::string_view reg_name = tokens[1].substr(0, tokens[1].find('['));
         int target_qubit_index = parse_qubit_index(tokens[1]);
@@ -172,8 +178,8 @@ void QASMParser::parse_tokens(std::vector<std::string_view> const& tokens, std::
             std::make_tuple<GateName, std::string, std::vector<int>, std::vector<int>, std::vector<double>>(
                 GateName::Y, std::string(reg_name), {target_qubit_index}, {}, std::move(params))
         );
-    } else if (command.substr(0, 3) == "rzz") {
-        // RZZ Gate — must be checked before "rz" to avoid prefix collision
+    } else if (gate_name == "rzz") {
+        // RZZ Gate
         std::vector<double> params = parse_params(command);
         std::string_view reg_name = tokens[1].substr(0, tokens[1].find('['));
 
@@ -191,7 +197,7 @@ void QASMParser::parse_tokens(std::vector<std::string_view> const& tokens, std::
             std::make_tuple<GateName, std::string, std::vector<int>, std::vector<int>, std::vector<double>>(
                 GateName::Rzz, std::string(reg_name), {target_qubit_index, control_qubit_index}, {}, std::move(params))
         );
-    } else if (command.substr(0, 2) == "rz") {
+    } else if (gate_name == "rz") {
         std::vector<double> params = parse_params(command);
         std::string_view reg_name = tokens[1].substr(0, tokens[1].find('['));
         int target_qubit_index = parse_qubit_index(tokens[1]);
@@ -200,7 +206,21 @@ void QASMParser::parse_tokens(std::vector<std::string_view> const& tokens, std::
             std::make_tuple<GateName, std::string, std::vector<int>, std::vector<int>, std::vector<double>>(
                 GateName::Z, std::string(reg_name), {target_qubit_index}, {}, std::move(params))
         );
-    } else if (command.substr(0, 2) == "u2") {
+    } else if (gate_name == "amp_damp") {
+        // Amplitude damping noise, amp_damp(gamma) q[i]. This is not part of OpenQASM 2, it is our own extension.
+        // The branch probabilities depend on the statevector, so we only store gamma here.
+        std::vector<double> params = parse_params(command);
+        if (params.size() != 1) {
+            throw std::runtime_error("amp_damp needs exactly one parameter, gamma");
+        }
+        std::string_view reg_name = tokens[1].substr(0, tokens[1].find('['));
+        int target_qubit_index = parse_qubit_index(tokens[1]);
+
+        gate_applications.push_back(
+            std::make_tuple<GateName, std::string, std::vector<int>, std::vector<int>, std::vector<double>>(
+                GateName::AmplitudeDamping, std::string(reg_name), {target_qubit_index}, {}, std::move(params))
+        );
+    } else if (gate_name == "u2") {
         // u2(φ, λ) = Rz(λ) · Ry(π/2) · Rz(φ)  [up to global phase]
         std::vector<double> params = parse_params(command);
         std::string_view reg_name = tokens[1].substr(0, tokens[1].find('['));
@@ -220,9 +240,22 @@ void QASMParser::parse_tokens(std::vector<std::string_view> const& tokens, std::
             std::make_tuple<GateName, std::string, std::vector<int>, std::vector<int>, std::vector<double>>(
                 GateName::Z, std::string(reg_name), {q}, {}, {phi})
         );
-    } else if (command.substr(0, 2) == "u3" || command.substr(0, 1) == "u") {
+    } else if (gate_name == "u1") {
+        // u1(λ) = Rz(λ)  [up to global phase]
+        // The only parameter is λ. We cannot use the u3 branch, because that branch reads the first parameter as θ.
+        std::vector<double> params = parse_params(command);
+        if (params.size() != 1) {
+            throw std::runtime_error("u1 needs exactly one parameter, lambda");
+        }
+        std::string_view reg_name = tokens[1].substr(0, tokens[1].find('['));
+        int q = parse_qubit_index(tokens[1]);
+
+        gate_applications.push_back(
+            std::make_tuple<GateName, std::string, std::vector<int>, std::vector<int>, std::vector<double>>(
+                GateName::Z, std::string(reg_name), {q}, {}, std::move(params))
+        );
+    } else if (gate_name == "u3" || gate_name == "u") {
         // u3(θ, φ, λ) = Rz(λ) · Ry(θ) · Rz(φ)  [up to global phase]
-        // Also catches u1(λ) = Rz(λ) as the degenerate θ=φ=0 case
         std::vector<double> params = parse_params(command);
         std::string_view reg_name = tokens[1].substr(0, tokens[1].find('['));
         int q = parse_qubit_index(tokens[1]);
@@ -246,6 +279,9 @@ void QASMParser::parse_tokens(std::vector<std::string_view> const& tokens, std::
         instructions.push_back(std::string(line_ref));
     } else if (command == "if") {
         instructions.push_back(std::string(line_ref));
+    } else {
+        // If we skip an unknown gate, the simulation gives wrong results without an error
+        throw std::runtime_error("Unknown QASM command: " + std::string(line_ref));
     }
 }
 

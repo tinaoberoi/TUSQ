@@ -185,6 +185,87 @@ static void test_qasm_all_gates() {
     CU_ASSERT_EQUAL(actual_sv, expected_sv);
 }
 
+// Test parsing our amplitude damping extension, amp_damp(gamma) q[i]
+static void test_parse_amp_damp() {
+    char const * const contents = "amp_damp(0.05) q[2];";
+    std::string filename = create_temp_file(contents);
+    // Run the parser
+    QASMParser p(filename.c_str());
+
+    // Cleanup
+    delete_file(filename.c_str());
+
+    std::vector<std::tuple<GateName, std::string, std::vector<int>, std::vector<int>, std::vector<double>>> actual = p.get_gate_applications();
+    std::vector<std::tuple<GateName, std::string, std::vector<int>, std::vector<int>, std::vector<double>>> expected {{GateName::AmplitudeDamping,"q",{2},{},{0.05}}};
+    CU_ASSERT_EQUAL(actual, expected);
+}
+
+// amp_damp without gamma is an error
+static void test_parse_amp_damp_missing_gamma() {
+    char const * const contents = "amp_damp q[0];";
+    std::string filename = create_temp_file(contents);
+
+    bool threw = false;
+    try {
+        QASMParser p(filename.c_str());
+    } catch (std::runtime_error const&) {
+        threw = true;
+    }
+
+    // Cleanup
+    delete_file(filename.c_str());
+    CU_ASSERT_TRUE(threw);
+}
+
+// An unknown gate is an error. Before, the parser skipped it without an error.
+static void test_parse_unknown_gate() {
+    char const * const contents = "t q[0];";
+    std::string filename = create_temp_file(contents);
+
+    bool threw = false;
+    try {
+        QASMParser p(filename.c_str());
+    } catch (std::runtime_error const&) {
+        threw = true;
+    }
+
+    // Cleanup
+    delete_file(filename.c_str());
+    CU_ASSERT_TRUE(threw);
+}
+
+// A gate whose name starts with a known name, for example rzx and rz, is also an error
+static void test_parse_unknown_gate_with_known_prefix() {
+    char const * const contents = "rzx(0.5) q[0],q[1];";
+    std::string filename = create_temp_file(contents);
+
+    bool threw = false;
+    try {
+        QASMParser p(filename.c_str());
+    } catch (std::runtime_error const&) {
+        threw = true;
+    }
+
+    // Cleanup
+    delete_file(filename.c_str());
+    CU_ASSERT_TRUE(threw);
+}
+
+// An indented gate is parsed as a usual gate
+static void test_parse_indented_gate() {
+    char const * const contents = "    h q[1];";
+    std::string filename = create_temp_file(contents);
+    // Run the parser
+    QASMParser p(filename.c_str());
+
+    // Cleanup
+    delete_file(filename.c_str());
+
+    std::vector<std::tuple<GateName, std::string, std::vector<int>, std::vector<int>, std::vector<double>>> actual = p.get_gate_applications();
+    std::vector<std::tuple<GateName, std::string, std::vector<int>, std::vector<int>, std::vector<double>>> expected {{GateName::H,"q",{1},{},{}}};
+    CU_ASSERT_EQUAL(actual, expected);
+}
+
 static int init_suite() {
     return 0;
 }
@@ -211,7 +292,12 @@ int main(int argc, char** argv) {
         (NULL == CU_add_test(pSuite,"Test Quantum Register", test_parse_quantum_register)) ||
         (NULL == CU_add_test(pSuite,"Test Bell State", test_parse_simple_circuit)) || 
         (NULL == CU_add_test(pSuite,"Test Gate Application", test_parse_single_gate)) || 
-        (NULL == CU_add_test(pSuite, "Test All Gates in Circuit", test_qasm_all_gates))    
+        (NULL == CU_add_test(pSuite, "Test All Gates in Circuit", test_qasm_all_gates)) ||
+        (NULL == CU_add_test(pSuite, "Test Amplitude Damping", test_parse_amp_damp)) ||
+        (NULL == CU_add_test(pSuite, "Test Amplitude Damping without gamma", test_parse_amp_damp_missing_gamma)) ||
+        (NULL == CU_add_test(pSuite, "Test Unknown Gate", test_parse_unknown_gate)) ||
+        (NULL == CU_add_test(pSuite, "Test Unknown Gate with Known Prefix", test_parse_unknown_gate_with_known_prefix)) ||
+        (NULL == CU_add_test(pSuite, "Test Indented Gate", test_parse_indented_gate))
     ) {
         CU_cleanup_registry();
         return CU_get_error();

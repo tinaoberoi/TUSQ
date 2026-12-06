@@ -378,10 +378,7 @@ public:
     virtual custatevecStatus_t sample_sv(int n_shots, bool randomize = true) override {
         if (randomize) {
             this->rand_nums.resize(n_shots);
-            srand(time(nullptr));
-            for (int i = 0; i < n_shots; i++) {
-                this->rand_nums[i] = static_cast<double>(rand()) / RAND_MAX;
-            }
+            fill_uniform_random(this->rand_nums);
         }
         // The multi-GPU protocol requires sorted random numbers for the
         // binary-search shot distribution step.

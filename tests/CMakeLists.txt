@@ -210,3 +210,25 @@ add_custom_target(run_test_all
   COMMAND test_statevector_fixtures || (echo "Test Failed" && exit 1)
   COMMAND ${CMAKE_COMMAND} -E echo "Ran all Statevector Fixture tests!"
 )
+
+# Executable for amplitude damping noise
+add_executable(
+  test_amplitude_damping
+  test_amplitude_damping.cpp
+  ../src/helper.cpp
+  ../src/qasm/qasm_parser.cpp
+)
+
+target_compile_options(test_amplitude_damping PUBLIC -std=c++17)
+
+target_include_directories(test_amplitude_damping PUBLIC ../include)
+
+target_link_libraries(
+  test_amplitude_damping
+  cunit
+  cudart
+  custatevec
+  cutensornet
+)
+
+add_test(NAME test_amplitude_damping COMMAND test_amplitude_damping)

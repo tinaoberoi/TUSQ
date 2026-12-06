@@ -21,6 +21,7 @@
 #include "state_dependent_noise.hpp"
 #include "gate_commutation.hpp"
 #include "tracking.hpp"
+#include "thread_pool.hpp"
 
 #ifdef __NVCC__
 #include <cuda_runtime.h>
@@ -280,6 +281,7 @@ class QuantumCircuit {
          * @param n_qubits Number of qubits in the circuit.
          * @param n_shots Number of realizations to sample.
          * @param n_threads Number of threads for the sampling and the commutation.
+         * The threads come from a thread pool of the circuit. Do not call this function from many threads at the same time.
          * @param gate_start Index of the first gate in the range.
          * @param gate_end Index after the last gate in the range. Values larger than the number of gates mean the end of the circuit.
          * @return A map of realizations and their counts.
@@ -309,6 +311,8 @@ class QuantumCircuit {
             } else {
                 // Clamp threads so each gets at least 1 shot; prevents shots_per_thread==0
                 // which would cause an infinite loop in the while below.
+                // We use the same threads for each call, so a call with few shots does not pay to start threads
+                ThreadPool& pool = get_thread_pool(n_threads);
                 int effective_threads = std::min(n_threads, n_shots);
                 int shots_per_thread = n_shots / effective_threads;
                 int shots_remaining = n_shots;
@@ -316,7 +320,7 @@ class QuantumCircuit {
                 while (shots_remaining > 0) {
                     int shots_iter = shots_remaining > shots_per_thread ? shots_per_thread : shots_remaining;
                     results_accum.push_back(
-                        std::async(&QuantumCircuit::generate_circuit_realizations_impl, this, n_qubits, shots_iter, tid, gate_start, gate_end)
+                        pool.submit(&QuantumCircuit::generate_circuit_realizations_impl, this, n_qubits, shots_iter, tid, gate_start, gate_end)
                     );
                     shots_remaining -= shots_iter;
                     tid += 1;
@@ -333,7 +337,7 @@ class QuantumCircuit {
                     }
                 }
                 if (do_er_commutation) {
-                    CircuitCommuter<scalar_type> er_commuter(gates, final_results, n_qubits, n_threads, gate_start);
+                    CircuitCommuter<scalar_type> er_commuter(gates, final_results, n_qubits, n_threads, gate_start, std::ref(pool));
                     std::map<std::vector<uint8_t>, int> final_realizations = er_commuter();
                     return final_realizations;
                 } else {
@@ -441,6 +445,21 @@ class QuantumCircuit {
 
         mutable void* gate_workspace;
         mutable std::size_t gate_workspace_size;
+
+        // Worker threads for ER tracking and commutation. We make the pool at the first call that needs it.
+        mutable std::unique_ptr<ThreadPool> thread_pool;
+
+        /**
+         * @brief Gets the thread pool of the circuit. Makes a new pool if there is none, or if its size is not n_threads.
+         * @param n_threads Number of worker threads.
+         * @return The thread pool.
+         */
+        ThreadPool& get_thread_pool(int n_threads) const {
+            if (!thread_pool || thread_pool->size() != static_cast<std::size_t>(n_threads)) {
+                thread_pool = std::make_unique<ThreadPool>(n_threads);
+            }
+            return *thread_pool;
+        }
 
         /**
          * @brief Stop the simulation if the circuit has state dependent noise.

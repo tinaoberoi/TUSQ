@@ -3,6 +3,7 @@
 
 #include "gate.hpp"
 #include "helper.hpp"
+#include "thread_pool.hpp"
 
 #include <set>
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <array>
 #include <iomanip>
 #include <functional>
+#include <optional>
 
 enum class CommutationResult : uint8_t {
     NO_COMMUTATION           = 0,
@@ -365,12 +367,14 @@ class CircuitCommuter{
          * @brief Constructor for circuit commuter
          * This does the reduction of gates into a form fit for comparison of commutation
          * @param gate_start Index of the first gate of the realizations. Realizations can be for a range of gates only.
+         * @param pool Thread pool for the tasks. If empty, we use std::async, which can start a new thread for each task.
          */
         CircuitCommuter(std::vector<std::unique_ptr<QuantumGate<scalar_type>>> const& gates, 
                 std::map<std::vector<uint8_t>, int> const& realizations, 
                 int const n_qubits, 
                 int const n_threads = 1,
-                std::size_t const gate_start = 0
+                std::size_t const gate_start = 0,
+                std::optional<std::reference_wrapper<ThreadPool>> pool = std::nullopt
             ) {
                 
             if (n_threads <= 1) {
@@ -395,8 +399,8 @@ class CircuitCommuter{
                 for (std::size_t i = 0; i < n_threads; i++) {
                     // Pass crefs as arguments since they are readonly and we don't want to copy
 
-                    results_accum[i] = (
-                        std::async(
+                    if (pool.has_value()) {
+                        results_accum[i] = pool->get().submit(
                             &CircuitCommuter::populate_realizations_impl, 
                             this, 
                             std::cref(gates), 
@@ -404,8 +408,20 @@ class CircuitCommuter{
                             itr_end, 
                             n_qubits,
                             gate_start
-                        )
-                    );
+                        );
+                    } else {
+                        results_accum[i] = (
+                            std::async(
+                                &CircuitCommuter::populate_realizations_impl, 
+                                this, 
+                                std::cref(gates), 
+                                itr_begin,
+                                itr_end, 
+                                n_qubits,
+                                gate_start
+                            )
+                        );
+                    }
 
                     itr_begin = itr_end;
                     itr_end = std::next(itr_begin, task_size);
